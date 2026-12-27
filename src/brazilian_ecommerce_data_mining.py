@@ -6,10 +6,11 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 from mlxtend.frequent_patterns import apriori, association_rules
-from sklearn.dummy import DummyClassifier
+from sklearn.dummy import DummyClassifier, DummyRegressor
 from sklearn.feature_extraction.text import CountVectorizer
-from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
-from sklearn.model_selection import StratifiedGroupKFold, train_test_split
+from sklearn.impute import SimpleImputer
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score, mean_absolute_error, r2_score
+from sklearn.model_selection import GroupShuffleSplit, StratifiedGroupKFold
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.tree import DecisionTreeRegressor, plot_tree
 
@@ -22,6 +23,9 @@ RANDOM_STATE = 42
 # Número mínimo de pedidos em que um conjunto de produtos precisa aparecer junto.
 MIN_ITEMSET_ORDERS = 3
 RULE_COLUMNS = ["product_1", "product_2", "order_count", "support", "confidence", "lift"]
+PHYSICAL_FEATURES = ["product_weight_g", "product_length_cm", "product_height_cm", "product_width_cm"]
+TREE_FEATURES = ["price", *PHYSICAL_FEATURES]
+TREE_TARGET = "freight_value"
 
 
 def load_csvs(data_dir: Path) -> dict[str, pd.DataFrame]:
@@ -174,19 +178,41 @@ def run_sentiment_classifier(reviews: pd.DataFrame) -> tuple[pd.DataFrame, pd.Da
     return comments.drop(columns="group"), pd.DataFrame(rows)
 
 
-def run_decision_tree(order_items: pd.DataFrame) -> tuple[DecisionTreeRegressor, float]:
-    x = order_items[["price", "freight_value"]]
-    y = order_items["order_item_id"]
-    x_train, x_test, y_train, y_test = train_test_split(x, y, test_size=0.3, random_state=42)
+def run_decision_tree(consolidated: pd.DataFrame) -> tuple[DecisionTreeRegressor, pd.DataFrame]:
+    """Prevê o frete de cada item a partir do preço, do peso e das dimensões do produto."""
+    data = consolidated.dropna(subset=[TREE_TARGET])
+    x = data[TREE_FEATURES].astype(float)
+    # Peso ou dimensão zero é fisicamente impossível: trata como ausente.
+    x[PHYSICAL_FEATURES] = x[PHYSICAL_FEATURES].mask(x[PHYSICAL_FEATURES] <= 0)
+    y = data[TREE_TARGET]
 
-    model = DecisionTreeRegressor(max_depth=3, random_state=42)
-    model.fit(x_train, y_train)
-    return model, model.score(x_test, y_test)
+    # Separa por produto: o mesmo produto não aparece no treino e no teste.
+    splitter = GroupShuffleSplit(n_splits=1, test_size=0.3, random_state=RANDOM_STATE)
+    train, test = next(splitter.split(x, y, groups=data["product_id"]))
+    imputer = SimpleImputer(strategy="median").fit(x.iloc[train])
+    x_train, x_test = imputer.transform(x.iloc[train]), imputer.transform(x.iloc[test])
+    y_train, y_test = y.iloc[train], y.iloc[test]
+
+    model = DecisionTreeRegressor(max_depth=3, random_state=RANDOM_STATE).fit(x_train, y_train)
+    baseline = DummyRegressor(strategy="mean").fit(x_train, y_train)
+    metrics = pd.DataFrame(
+        [
+            {
+                "model": name,
+                "r2": r2_score(y_test, estimator.predict(x_test)),
+                "mae": mean_absolute_error(y_test, estimator.predict(x_test)),
+                "n_train": len(train),
+                "n_test": len(test),
+            }
+            for name, estimator in [("decision_tree", model), ("baseline_mean", baseline)]
+        ]
+    )
+    return model, metrics
 
 
 def save_tree_figure(model: DecisionTreeRegressor) -> None:
     plt.figure(figsize=(20, 10))
-    plot_tree(model, feature_names=["price", "freight_value"], filled=True)
+    plot_tree(model, feature_names=TREE_FEATURES, filled=True)
     plt.tight_layout()
     plt.savefig(FIGURES_DIR / "decision_tree.png", dpi=150)
     plt.close()
@@ -216,12 +242,12 @@ def main() -> None:
     predictions.to_csv(OUTPUTS_DIR / "sentiment_predictions.csv", index=False)
     sentiment_metrics.to_csv(OUTPUTS_DIR / "sentiment_metrics.csv", index=False)
 
-    tree_model, tree_score = run_decision_tree(frames["items"])
+    tree_model, tree_metrics = run_decision_tree(consolidated)
     save_tree_figure(tree_model)
-    (OUTPUTS_DIR / "decision_tree_score.txt").write_text(f"R2 score: {tree_score:.6f}\n", encoding="utf-8")
+    tree_metrics.to_csv(OUTPUTS_DIR / "decision_tree_metrics.csv", index=False)
 
     print(sentiment_metrics.to_string(index=False))
-    print(f"Decision tree score: {tree_score:.6f}")
+    print(tree_metrics.to_string(index=False))
     print(f"Outputs saved to: {OUTPUTS_DIR}")
 
 
