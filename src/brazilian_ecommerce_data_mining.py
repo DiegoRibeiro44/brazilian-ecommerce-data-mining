@@ -6,8 +6,10 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import pandas as pd
 from mlxtend.frequent_patterns import apriori, association_rules
+from sklearn.dummy import DummyClassifier
 from sklearn.feature_extraction.text import CountVectorizer
-from sklearn.model_selection import train_test_split
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, f1_score
+from sklearn.model_selection import StratifiedGroupKFold, train_test_split
 from sklearn.naive_bayes import MultinomialNB
 from sklearn.tree import DecisionTreeRegressor, plot_tree
 
@@ -123,24 +125,53 @@ def run_association_rules(order_items: pd.DataFrame, sample_frac: float) -> pd.D
     return rules[RULE_COLUMNS].sort_values(["lift", "order_count"], ascending=False)
 
 
-def run_sentiment_baseline(comments: pd.Series) -> pd.DataFrame:
-    df_comments = comments.dropna().reset_index(drop=True).to_frame(name="review_comment_message")
-    labeled = df_comments.head(16).copy()
-    labeled["sentiment"] = [
-        "positivo", "positivo", "positivo", "negativo",
-        "negativo", "negativo", "positivo", "negativo",
-        "positivo", "positivo", "negativo", "positivo",
-        "negativo", "positivo", "positivo", "negativo",
-    ]
+def run_sentiment_classifier(reviews: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Naive Bayes com rótulo derivado da nota: 4-5 positivo, 1-2 negativo, 3 fora do treino e do teste."""
+    # O mesmo review_id pode estar ligado a mais de um pedido; conta uma vez só.
+    comments = (
+        reviews.dropna(subset=["review_comment_message", "review_score"])
+        .drop_duplicates("review_id")[["review_id", "review_score", "review_comment_message"]]
+        .reset_index(drop=True)
+    )
+    vectorizer = CountVectorizer(strip_accents="unicode")
+    # Textos com os mesmos termos formam um grupo e ficam inteiros no treino ou no teste.
+    analyzer = vectorizer.build_analyzer()
+    comments["group"] = comments["review_comment_message"].map(lambda text: " ".join(sorted(analyzer(text))))
+    comments = comments[comments["group"] != ""].reset_index(drop=True)
+    comments["label"] = comments["review_score"].map({1: "negativo", 2: "negativo", 4: "positivo", 5: "positivo"})
 
-    vectorizer = CountVectorizer()
-    x_train = vectorizer.fit_transform(labeled["review_comment_message"])
-    model = MultinomialNB()
-    model.fit(x_train, labeled["sentiment"])
+    labeled = comments.dropna(subset=["label"])
+    if labeled.groupby("label")["group"].nunique().reindex(["negativo", "positivo"], fill_value=0).min() < 5:
+        raise ValueError("São necessários ao menos 5 comentários distintos de cada classe para treinar o sentimento.")
+    splitter = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=RANDOM_STATE)
+    train_pos, test_pos = next(splitter.split(labeled, labeled["label"], labeled["group"]))
+    train, test = labeled.iloc[train_pos], labeled.iloc[test_pos]
 
-    transformed_all = vectorizer.transform(df_comments["review_comment_message"])
-    predictions = model.predict(transformed_all)
-    return df_comments.assign(sentiment=predictions)
+    x_train = vectorizer.fit_transform(train["review_comment_message"])
+    x_test = vectorizer.transform(test["review_comment_message"])
+    model = MultinomialNB().fit(x_train, train["label"])
+    baseline = DummyClassifier(strategy="most_frequent").fit(x_train, train["label"])
+
+    rows = []
+    for name, estimator in [("naive_bayes", model), ("baseline_majority", baseline)]:
+        predicted = estimator.predict(x_test)
+        rows.append(
+            {
+                "model": name,
+                "balanced_accuracy": balanced_accuracy_score(test["label"], predicted),
+                "macro_f1": f1_score(test["label"], predicted, average="macro", zero_division=0),
+                "accuracy": accuracy_score(test["label"], predicted),
+                "n_train": len(train),
+                "n_test": len(test),
+                "test_positive_share": (test["label"] == "positivo").mean(),
+            }
+        )
+
+    comments["predicted"] = model.predict(vectorizer.transform(comments["review_comment_message"]))
+    comments["split"] = "fora"
+    comments.loc[train.index, "split"] = "treino"
+    comments.loc[test.index, "split"] = "teste"
+    return comments.drop(columns="group"), pd.DataFrame(rows)
 
 
 def run_decision_tree(order_items: pd.DataFrame) -> tuple[DecisionTreeRegressor, float]:
@@ -181,12 +212,15 @@ def main() -> None:
 
     consolidated.describe(include="all").transpose().to_csv(OUTPUTS_DIR / "dataset_profile.csv")
     run_association_rules(frames["items"], args.sample_frac).to_csv(OUTPUTS_DIR / "association_rules.csv", index=False)
-    run_sentiment_baseline(consolidated["review_comment_message"]).to_csv(OUTPUTS_DIR / "sentiment_predictions.csv", index=False)
+    predictions, sentiment_metrics = run_sentiment_classifier(frames["reviews"])
+    predictions.to_csv(OUTPUTS_DIR / "sentiment_predictions.csv", index=False)
+    sentiment_metrics.to_csv(OUTPUTS_DIR / "sentiment_metrics.csv", index=False)
 
     tree_model, tree_score = run_decision_tree(frames["items"])
     save_tree_figure(tree_model)
     (OUTPUTS_DIR / "decision_tree_score.txt").write_text(f"R2 score: {tree_score:.6f}\n", encoding="utf-8")
 
+    print(sentiment_metrics.to_string(index=False))
     print(f"Decision tree score: {tree_score:.6f}")
     print(f"Outputs saved to: {OUTPUTS_DIR}")
 
