@@ -136,3 +136,7 @@ par mais frequente aparece em 34 pedidos: são indícios, não padrões fortes.
   só as linhas `teste` servem para avaliar o modelo.
 - O frete também depende da distância entre vendedor e cliente, que a árvore não usa. Ela é rasa
   (profundidade 3) para ser legível, não para prever bem.
+
+## Licença
+
+Código sob a [licença MIT](LICENSE). Dados, enunciados e outros materiais de terceiros seguem os termos de origem.
