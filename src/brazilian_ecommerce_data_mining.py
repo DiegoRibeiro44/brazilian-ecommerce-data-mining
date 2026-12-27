@@ -31,19 +31,47 @@ def load_csvs(data_dir: Path) -> dict[str, pd.DataFrame]:
     return {name: pd.read_csv(data_dir / filename) for name, filename in files.items()}
 
 
-def build_consolidated_dataset(frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
-    merged = pd.merge(frames["items"], frames["orders"], on="order_id", how="left")
-    products = pd.merge(frames["products"], frames["translation"], on="product_category_name", how="left")
-    merged = pd.merge(merged, products, on="product_id", how="left")
-    merged = pd.merge(merged, frames["payments"], on="order_id", how="left")
-    merged = pd.merge(merged, frames["customers"], on="customer_id", how="left")
-    merged = pd.merge(merged, frames["sellers"], on="seller_id", how="left")
-    merged = pd.merge(
-        merged,
-        frames["reviews"][["order_id", "review_score", "review_comment_message"]],
-        on="order_id",
-        how="left",
+def aggregate_payments(payments: pd.DataFrame) -> pd.DataFrame:
+    """Uma linha por pedido; um pedido pode ter vários pagamentos (ex.: cartão + voucher)."""
+    return payments.groupby("order_id", as_index=False).agg(
+        order_payment_value=("payment_value", "sum"),
+        payment_count=("payment_value", "size"),
+        max_payment_installments=("payment_installments", "max"),
+        payment_types=("payment_type", lambda x: ", ".join(sorted(x.dropna().unique()))),
     )
+
+
+def aggregate_reviews(reviews: pd.DataFrame) -> pd.DataFrame:
+    """Uma linha por pedido: nota média e o comentário não vazio mais recente."""
+    ordered = reviews.sort_values("review_creation_date", kind="stable")
+    return ordered.groupby("order_id", as_index=False).agg(
+        review_score_mean=("review_score", "mean"),
+        review_count=("review_id", "size"),
+        # "last" ignora valores ausentes.
+        review_comment_message=("review_comment_message", "last"),
+    )
+
+
+def build_consolidated_dataset(frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """Integra as tabelas mantendo exatamente uma linha por item de pedido."""
+    items = frames["items"]
+    # validate="many_to_one" faz o merge falhar se a tabela da direita repetir a chave.
+    products = pd.merge(
+        frames["products"], frames["translation"], on="product_category_name", how="left", validate="many_to_one"
+    )
+    merged = items
+    for table, key in [
+        (frames["orders"], "order_id"),
+        (products, "product_id"),
+        (aggregate_payments(frames["payments"]), "order_id"),
+        (frames["customers"], "customer_id"),
+        (frames["sellers"], "seller_id"),
+        (aggregate_reviews(frames["reviews"]), "order_id"),
+    ]:
+        merged = pd.merge(merged, table, on=key, how="left", validate="many_to_one")
+
+    if len(merged) != len(items) or merged.duplicated(["order_id", "order_item_id"]).any():
+        raise ValueError("A base consolidada deveria ter exatamente uma linha por item de pedido.")
     return merged
 
 
