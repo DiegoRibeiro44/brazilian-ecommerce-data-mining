@@ -113,10 +113,22 @@ Arquivos gerados em `outputs/`:
 - `decision_tree_metrics.csv` — R² e MAE no teste, modelo e referência
 - `figures/decision_tree.png` — visualização da árvore
 
+### Resultados com os dados do Olist
+
+Execução com `--sample-frac 1` (112.650 itens). As métricas são do conjunto de teste:
+
+| Análise | Modelo | Referência |
+|---|---|---|
+| Sentimento: acurácia balanceada | 0,907 | 0,500 |
+| Sentimento: macro F1 | 0,900 | 0,415 |
+| Frete: R² | 0,403 | -0,002 |
+| Frete: MAE | R$ 7,10 | R$ 8,88 |
+
+As regras de associação saíram de só 1.281 pedidos com dois ou mais produtos, entre 98.666. Foram 138 regras, e o
+par mais frequente aparece em 34 pedidos: são indícios, não padrões fortes.
+
 ## Limites
 
-- **Esta versão ainda não foi executada com os dados reais do Olist.** Foi testada apenas com CSVs
-  sintéticos que imitam os nomes de colunas do dataset, então não há resultados reais a relatar aqui.
 - A maioria dos pedidos do Olist tem um só produto. Com a amostra padrão de 5%, é possível que poucas regras
   (ou nenhuma) sejam encontradas; prefira `--sample-frac 1`. Regras com `order_count` baixo são exploratórias,
   mesmo com lift alto.
