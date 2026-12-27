@@ -16,6 +16,11 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUTS_DIR = PROJECT_ROOT / "outputs"
 FIGURES_DIR = OUTPUTS_DIR / "figures"
 
+RANDOM_STATE = 42
+# Número mínimo de pedidos em que um conjunto de produtos precisa aparecer junto.
+MIN_ITEMSET_ORDERS = 3
+RULE_COLUMNS = ["product_1", "product_2", "order_count", "support", "confidence", "lift"]
+
 
 def load_csvs(data_dir: Path) -> dict[str, pd.DataFrame]:
     files = {
@@ -76,23 +81,46 @@ def build_consolidated_dataset(frames: dict[str, pd.DataFrame]) -> pd.DataFrame:
 
 
 def run_association_rules(order_items: pd.DataFrame, sample_frac: float) -> pd.DataFrame:
-    sampled = order_items.sample(frac=sample_frac, random_state=42)
-    transactions = (
-        sampled.groupby(["order_id", "product_id"])["product_id"]
-        .count()
-        .unstack()
-        .fillna(0)
-        .astype(bool)
+    """Regras entre produtos comprados no mesmo pedido, amostrando pedidos inteiros.
+
+    Só pedidos com 2+ produtos distintos podem formar pares, então a matriz do Apriori
+    usa apenas eles e os produtos que ocorrem neles o suficiente. As contagens são depois
+    referidas a todos os pedidos amostrados, inclusive os de um só produto: suporte,
+    confiança e lift são os mesmos que se obteriam com a matriz completa.
+    """
+    baskets = order_items[["order_id", "product_id"]].drop_duplicates()
+    order_ids = pd.Series(sorted(baskets["order_id"].unique()))
+    sampled_ids = order_ids.sample(frac=sample_frac, random_state=RANDOM_STATE)
+    baskets = baskets[baskets["order_id"].isin(sampled_ids)]
+    orders_per_product = baskets["product_id"].value_counts()
+
+    multi = baskets[baskets.groupby("order_id")["product_id"].transform("size") >= 2]
+    product_counts = multi["product_id"].value_counts()
+    multi = multi[multi["product_id"].isin(product_counts[product_counts >= MIN_ITEMSET_ORDERS].index)]
+    print(
+        f"Association rules: {len(sampled_ids)} sampled orders, {multi['order_id'].nunique()} usable baskets, "
+        f"{multi['product_id'].nunique()} products"
     )
-    itemsets = apriori(transactions, min_support=0.0005, use_colnames=True)
-    if itemsets.empty:
-        return pd.DataFrame(columns=["product_1", "product_2", "support", "confidence", "lift"])
+    if multi.empty:
+        return pd.DataFrame(columns=RULE_COLUMNS)
+
+    transactions = pd.crosstab(multi["order_id"], multi["product_id"]).astype(bool)
+    # O desconto de 0,5 evita perder conjuntos no limite por arredondamento.
+    min_support = (MIN_ITEMSET_ORDERS - 0.5) / len(transactions)
+    itemsets = apriori(transactions, min_support=min_support, use_colnames=True, low_memory=True)
+
+    counts = (itemsets["support"] * len(transactions)).round()
+    single = itemsets["itemsets"].map(len) == 1
+    counts[single] = itemsets.loc[single, "itemsets"].map(lambda x: orders_per_product[next(iter(x))])
+    itemsets["support"] = counts / len(sampled_ids)
+    if single.all():
+        return pd.DataFrame(columns=RULE_COLUMNS)
 
     rules = association_rules(itemsets, metric="lift", min_threshold=1)
-    result = rules[["antecedents", "consequents", "support", "confidence", "lift"]].copy()
-    result["product_1"] = result["antecedents"].apply(lambda x: ", ".join(map(str, sorted(x))))
-    result["product_2"] = result["consequents"].apply(lambda x: ", ".join(map(str, sorted(x))))
-    return result[["product_1", "product_2", "support", "confidence", "lift"]].sort_values("lift", ascending=False)
+    rules["order_count"] = (rules["support"] * len(sampled_ids)).round().astype(int)
+    rules["product_1"] = rules["antecedents"].apply(lambda x: ", ".join(map(str, sorted(x))))
+    rules["product_2"] = rules["consequents"].apply(lambda x: ", ".join(map(str, sorted(x))))
+    return rules[RULE_COLUMNS].sort_values(["lift", "order_count"], ascending=False)
 
 
 def run_sentiment_baseline(comments: pd.Series) -> pd.DataFrame:
@@ -136,7 +164,9 @@ def save_tree_figure(model: DecisionTreeRegressor) -> None:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run Olist data mining workflows.")
     parser.add_argument("--data-dir", required=True)
-    parser.add_argument("--sample-frac", type=float, default=0.05)
+    parser.add_argument(
+        "--sample-frac", type=float, default=0.05, help="Fraction of whole orders used in the association rules."
+    )
     return parser.parse_args()
 
 
